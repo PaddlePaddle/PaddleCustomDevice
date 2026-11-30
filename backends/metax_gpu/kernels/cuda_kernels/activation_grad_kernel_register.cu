@@ -241,7 +241,26 @@ DEFINE_GPU_ACTIVATION_GRAD_KERNEL_DEPX(TanhShrink, CudaTanhShrinkGradFunctor);
 DEFINE_GPU_ACTIVATION_GRAD_KERNEL_DEPX(Square, CudaSquareGradFunctor);
 
 DEFINE_GPU_ACTIVATION_GRAD_KERNEL_DEPOUT(Exp, CudaExpGradFunctor);
-DEFINE_GPU_ACTIVATION_GRAD_KERNEL_DEPOUT(Expm1, CudaExpm1GradFunctor);
+
+// Use the dependency declared by the Paddle headers being built against.
+template <typename T, typename Context>
+void Expm1GradKernel(const Context& dev_ctx,
+                     const DenseTensor& x_or_out,
+                     const DenseTensor& dout,
+                     DenseTensor* dx) {
+  using Functor = funcs::CudaExpm1GradFunctor<T>;
+  constexpr auto deps = Functor::FwdDeps();
+  static_assert(deps == funcs::kDepX || deps == funcs::kDepOut,
+                "Expm1GradKernel expects one forward tensor");
+  ActivationGradGPUImpl<T, Context, Functor>(
+      dev_ctx,
+      deps == funcs::kDepX ? &x_or_out : nullptr,
+      deps == funcs::kDepOut ? &x_or_out : nullptr,
+      &dout,
+      dx,
+      Functor{});
+}
+
 DEFINE_GPU_ACTIVATION_GRAD_KERNEL_DEPOUT(Reciprocal, CudaReciprocalGradFunctor);
 DEFINE_GPU_ACTIVATION_GRAD_KERNEL_DEPOUT(Sqrt, CudaSqrtGradFunctor);
 DEFINE_GPU_ACTIVATION_GRAD_KERNEL_DEPOUT(Rsqrt, CudaRsqrtGradFunctor);

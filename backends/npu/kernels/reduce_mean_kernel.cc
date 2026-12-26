@@ -62,80 +62,29 @@ void MeanKernel(const Context& dev_ctx,
   EXEC_NPU_CMD(aclnnMean, dev_ctx, x, dims, keep_dim, dst_dtype, *out);
 }
 
+// Keep the reciprocal in FP32 on the legacy path. Scaling the smaller
+// gradient avoids a full-sized FP32 buffer.
 template <typename T, typename Context>
 void MeanGradAclop(const Context& dev_ctx,
-                   const phi::DenseTensor& x,
-                   const phi::DenseTensor& out_grad,
-                   const phi::IntArray& axes,
-                   bool keep_dim,
-                   bool reduce_all,
+                   const phi::DenseTensor& grad,
+                   int64_t count,
+                   phi::DenseTensor* scaled,
                    phi::DenseTensor* x_grad) {
-  aclrtStream stream = static_cast<aclrtStream>(dev_ctx.stream());
-  auto reduce_dims = axes.GetData();
-  dev_ctx.template Alloc<T>(x_grad);
-  if (x.dims().size() == 0) {
-    TensorCopy(dev_ctx, out_grad, true, x_grad);
-    return;
-  }
+  auto muls = [](const std::vector<phi::DenseTensor>& inputs,
+                 const std::vector<phi::DenseTensor>& outputs,
+                 const NPUAttributeMap& attrs,
+                 const phi::CustomContext& ctx) {
+    NpuOpRunner("Muls", inputs, outputs, attrs).Run(ctx.stream());
+  };
+  NpuOpRunner::TypeAdapter({grad},
+                           {*scaled},
+                           {{"value", 1.0f / static_cast<float>(count)}},
+                           dev_ctx,
+                           muls,
+                           {phi::DataType::FLOAT32},
+                           {phi::DataType::FLOAT32});
 
-  int reduce_numel = 1;
-
-  auto input_dims = x.dims();
-
-  if (reduce_all || reduce_dims.size() == 0) {
-    reduce_dims.clear();
-    for (int d = 0; d < input_dims.size(); ++d) {
-      reduce_dims.push_back(static_cast<int>(d));
-    }
-  }
-  for (auto& d : reduce_dims) {
-    if (d < 0) {
-      d = d + input_dims.size();
-    }
-    reduce_numel *= input_dims[d];
-  }
-
-  if (x_grad->numel() > 1) {
-    phi::DenseTensor tensor_value;
-    phi::DenseTensorMeta value_meta = {x_grad->dtype(), {1}};
-    tensor_value.set_meta(value_meta);
-    dev_ctx.template Alloc<T>(&tensor_value);
-    FillNpuTensorWithConstant<T>(
-        &tensor_value,
-        dev_ctx,
-        static_cast<T>(static_cast<T>(1.0f) / static_cast<T>(reduce_numel)));
-
-    NpuOpRunner runner;
-    runner.SetType("Fill")
-        .AddInput(dev_ctx, phi::vectorize(input_dims))
-        .AddInput(tensor_value)
-        .AddOutput(*x_grad)
-        .Run(stream);
-  } else {
-    // CANN op Fill/FillD would raise error when output's numel is 1.
-    FillNpuTensorWithConstant<T>(
-        x_grad,
-        dev_ctx,
-        static_cast<T>(static_cast<T>(1.0f) / static_cast<T>(reduce_numel)));
-  }
-
-  phi::DenseTensor transformed_x_grad, transformed_out_grad;
-  phi::DenseTensor tmp_out_grad;
-  auto tmp_output_dims = input_dims;
-  for (auto d : reduce_dims) {
-    tmp_output_dims[d] = 1;
-  }
-  tmp_out_grad = out_grad;
-  tmp_out_grad.ResizeAndAllocate(tmp_output_dims);
-  NpuElementWiseOpBroadcast<T>(dev_ctx,
-                               x_grad,
-                               &tmp_out_grad,
-                               0,
-                               &transformed_x_grad,
-                               &transformed_out_grad);
-  const auto& runner2 = NpuOpRunner(
-      "Mul", {transformed_x_grad, transformed_out_grad}, {*x_grad}, {});
-  runner2.Run(stream);
+  NpuBroadcast<T>(dev_ctx, scaled, 0, x_grad->dims(), x_grad);
 }
 
 template <typename T, typename Context>
@@ -143,48 +92,51 @@ void MeanGradKernel(const Context& dev_ctx,
                     const phi::DenseTensor& x,
                     const phi::DenseTensor& out_grad,
                     const phi::IntArray& axes,
-                    bool keep_dim,
+                    bool /*keep_dim*/,
                     bool reduce_all,
                     phi::DenseTensor* x_grad) {
-  DO_COMPATIBILITY(
-      aclnnInplaceFillScalar,
-      (custom_kernel::MeanGradAclop<T, Context>(
-          dev_ctx, x, out_grad, axes, keep_dim, reduce_all, x_grad)));
-  auto reduce_dims = axes.GetData();
-  dev_ctx.template Alloc<T>(x_grad);
-  if (x.dims().size() == 0) {
-    TensorCopy(dev_ctx, out_grad, true, x_grad);
+  if (x.numel() == 0) {
+    dev_ctx.template Alloc<T>(x_grad);
     return;
   }
-  int reduce_numel = 1;
-  auto input_dims = x.dims();
+  auto grad = out_grad;
+  const int64_t count = x.numel() / out_grad.numel();
+  // Scalar inputs and singleton reductions need no scaling or broadcasting.
+  if (count == 1) {
+    grad.Resize(x.dims());
+    TensorCopy(dev_ctx, grad, false, x_grad);
+    return;
+  }
 
-  if (reduce_all || reduce_dims.size() == 0) {
-    reduce_dims.clear();
-    for (int d = 0; d < input_dims.size(); ++d) {
-      reduce_dims.push_back(static_cast<int>(d));
+  auto dims = x.dims();
+  auto reduce_dims = axes.GetData();
+  if (reduce_all || reduce_dims.empty()) {
+    for (int i = 0; i < dims.size(); ++i) {
+      dims[i] = 1;
+    }
+  } else {
+    for (auto d : reduce_dims) {
+      dims[d < 0 ? d + dims.size() : d] = 1;
     }
   }
-  for (auto& d : reduce_dims) {
-    if (d < 0) {
-      d = d + input_dims.size();
-    }
-    reduce_numel *= input_dims[d];
-  }
-  auto fill_scalar =
-      static_cast<T>(static_cast<T>(1.0f) / static_cast<T>(reduce_numel));
-  aclDataType acl_data_type = ConvertToNpuDtype(x.dtype());
-  static const auto aclCreateScalar = GET_OP_API_FUNC(aclCreateScalar);
-  aclScalar* acl_scalar = aclCreateScalar(&fill_scalar, acl_data_type);
-  EXEC_NPU_CMD(aclnnInplaceFillScalar, dev_ctx, *x_grad, acl_scalar);
-  auto tmp_output_dims = input_dims;
-  for (auto d : reduce_dims) {
-    tmp_output_dims[d] = 1;
-  }
-  phi::DenseTensor tmp_out_grad;
-  tmp_out_grad = out_grad;
-  tmp_out_grad.ResizeAndAllocate(tmp_output_dims);
-  EXEC_NPU_CMD(aclnnMul, dev_ctx, *x_grad, tmp_out_grad, *x_grad);
+
+  grad.Resize(dims);
+
+  // Scale the smaller tensor first. Neither count nor its reciprocal
+  // has to be representable in the output dtype.
+  phi::DenseTensor scaled;
+  scaled.Resize(dims);
+  dev_ctx.template Alloc<T>(&scaled);
+  dev_ctx.template Alloc<T>(x_grad);
+  DO_COMPATIBILITY(aclnnDivs,
+                   (custom_kernel::MeanGradAclop<T, Context>(
+                       dev_ctx, grad, count, &scaled, x_grad)));
+  DO_COMPATIBILITY(aclnnInplaceCopy,
+                   (custom_kernel::MeanGradAclop<T, Context>(
+                       dev_ctx, grad, count, &scaled, x_grad)));
+  phi::Scalar divisor(static_cast<float>(count));
+  EXEC_NPU_CMD(aclnnDivs, dev_ctx, grad, divisor, scaled);
+  EXEC_NPU_CMD(aclnnInplaceCopy, dev_ctx, *x_grad, scaled);
 }
 
 }  // namespace custom_kernel

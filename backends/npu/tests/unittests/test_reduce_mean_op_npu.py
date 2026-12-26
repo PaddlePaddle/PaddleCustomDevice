@@ -261,5 +261,51 @@ class TestReduceAll(Test1DReduce):
         self.outputs = {"Out": self.inputs["X"].mean()}
 
 
+class TestMeanGradLargeReduction(unittest.TestCase):
+    def test_fp16(self):
+        # The reduction size overflows FP16, but both gradients are representable.
+        with paddle.base.dygraph.guard(paddle.CustomPlace("npu", 0)):
+            x = paddle.zeros([256, 2, 256], dtype="float16")
+            x.stop_gradient = False
+            y = paddle.mean(x, axis=[0, -1])
+            grad = paddle.to_tensor([1024.0, -512.0], dtype="float16")
+            (dx,) = paddle.grad([y], [x], grad_outputs=[grad])
+
+            self.assertEqual(dx.dtype, paddle.float16)
+            expected = np.array([1.0 / 64, -1.0 / 128], dtype=np.float16)
+            expected = np.broadcast_to(expected[None, :, None], x.shape)
+            np.testing.assert_array_equal(dx.numpy(), expected)
+
+    def test_fp16_reciprocal_underflow(self):
+        # 1 / 2**25 rounds to zero in FP16. The scaled gradient does not.
+        with paddle.base.dygraph.guard(paddle.CustomPlace("npu", 0)):
+            x = paddle.zeros([1, 1 << 25], dtype="float16")
+            x.stop_gradient = False
+            y = paddle.mean(x, axis=1)
+            grad = paddle.to_tensor([1024.0], dtype="float16")
+            (dx,) = paddle.grad([y], [x], grad_outputs=[grad])
+
+            self.assertEqual(dx.dtype, paddle.float16)
+            self.assertEqual(dx.min().item(), 1.0 / 32768)
+            self.assertEqual(dx.max().item(), 1.0 / 32768)
+
+    def test_fp16_eight_dimensions(self):
+        # Alternating reduction axes must still broadcast to all eight dimensions.
+        with paddle.base.dygraph.guard(paddle.CustomPlace("npu", 0)):
+            x = paddle.zeros([2, 4, 2, 8, 2, 16, 2, 128], dtype="float16")
+            x.stop_gradient = False
+            y = paddle.mean(x, axis=[1, 3, 5, 7], keepdim=True)
+            grad = paddle.to_tensor(
+                np.arange(16, dtype=np.float16).reshape(y.shape) * 64
+            )
+            (dx,) = paddle.grad([y], [x], grad_outputs=[grad])
+
+            self.assertEqual(dx.dtype, paddle.float16)
+            expected = grad.numpy().astype(np.float32) / 65536
+            np.testing.assert_array_equal(
+                dx.numpy(), np.broadcast_to(expected, x.shape)
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
